@@ -15,7 +15,7 @@ using System.Windows.Forms;
 
 static class AppInfo
 {
-    public const string Version = "1.4.0";
+    public const string Version = "1.5.0";
     // GitHub 仓库，格式：用户名/仓库名
     public const string Repo = "lotusVienna/Launcher";
 }
@@ -28,6 +28,7 @@ class Item
     public bool Admin;                                   // 以管理员身份运行
     public string Group = "";                            // 所属分组，空 = 未分组
     public string Hotkey = "";                           // 全局快捷键，如 Ctrl+Alt+1
+    public string Web = "";                              // 网页项的打开方式："" 普通 / "incognito" 无痕 / "profile:Profile 1" 指定用户
     public List<Process> Procs = new List<Process>();   // 同一项可同时运行多个实例
     public Panel Row;
     public Label Dot, NameLbl;
@@ -711,14 +712,15 @@ class LauncherForm : Form
             {
                 var parts = line.Substring(i + 1).Split(new char[] { '|' });
                 bool adm = false;
-                string grp = "", hk = "";
+                string grp = "", hk = "", web = "";
                 for (int q = 1; q < parts.Length; q++)
                 {
                     if (parts[q] == "admin") adm = true;
                     else if (parts[q].StartsWith("g:", StringComparison.Ordinal)) grp = NormGroup(parts[q].Substring(2));
                     else if (parts[q].StartsWith("k:", StringComparison.Ordinal)) hk = parts[q].Substring(2).Trim();
+                    else if (parts[q].StartsWith("w:", StringComparison.Ordinal)) web = parts[q].Substring(2).Trim();
                 }
-                AddItem(line.Substring(0, i), parts[0], adm, grp, hk);
+                AddItem(line.Substring(0, i), parts[0], adm, grp, hk, web);
             }
         }
     }
@@ -737,10 +739,239 @@ class LauncherForm : Form
         foreach (var g in groups) sb.AppendLine("#group=" + g);
         foreach (var c in collapsed) sb.AppendLine("#collapsed=" + c);
         foreach (var it in items)
-            sb.AppendLine(it.Name + "|" + it.Path + (it.Admin ? "|admin" : "") + (it.Group.Length > 0 ? "|g:" + it.Group : "") + (it.Hotkey.Length > 0 ? "|k:" + it.Hotkey : ""));
+            sb.AppendLine(it.Name + "|" + it.Path + (it.Admin ? "|admin" : "") + (it.Group.Length > 0 ? "|g:" + it.Group : "") + (it.Hotkey.Length > 0 ? "|k:" + it.Hotkey : "") + (it.Web.Length > 0 ? "|w:" + it.Web : ""));
         Directory.CreateDirectory(Dir);
         File.WriteAllText(Cfg, sb.ToString(), new UTF8Encoding(false));
         RegisterHotkeys();
+    }
+
+    // ================= 网页项（用 Chrome 打开：普通 / 指定用户 / 无痕，三选一） =================
+    class ProfileInfo
+    {
+        public string Dir = "", Name = "", Account = "";
+        public override string ToString()
+        {
+            return Name + (Account.Length > 0 ? "（" + Account + "）" : "") + "  ·  " + Dir;
+        }
+    }
+
+    List<ProfileInfo> chromeProfiles;
+
+    static bool IsWeb(Item it) { return it.Path.StartsWith("web:", StringComparison.Ordinal); }
+
+    // 读 Chrome 自己的用户列表（Local State 里的 info_cache），不用手填文件夹名
+    List<ProfileInfo> GetProfiles()
+    {
+        if (chromeProfiles != null) return chromeProfiles;
+        var r = new List<ProfileInfo>();
+        try
+        {
+            string path = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                @"Google\Chrome\User Data\Local State");
+            if (File.Exists(path))
+            {
+                string json;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var sr = new StreamReader(fs, Encoding.UTF8))
+                    json = sr.ReadToEnd();
+                int ic = json.IndexOf("\"info_cache\"", StringComparison.Ordinal);
+                if (ic >= 0)
+                {
+                    string sub = json.Substring(ic);
+                    var ms = Regex.Matches(sub, "\"(Default|Profile [0-9]+)\"\\s*:\\s*\\{");
+                    for (int i = 0; i < ms.Count; i++)
+                    {
+                        int st = ms[i].Index;
+                        int en = i + 1 < ms.Count ? ms[i + 1].Index : Math.Min(sub.Length, st + 6000);
+                        string seg = sub.Substring(st, en - st);
+                        var p = new ProfileInfo();
+                        p.Dir = ms[i].Groups[1].Value;
+                        var nm = Regex.Match(seg, "\"name\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+                        if (nm.Success) p.Name = Regex.Unescape(nm.Groups[1].Value);
+                        var un = Regex.Match(seg, "\"user_name\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
+                        if (un.Success) p.Account = Regex.Unescape(un.Groups[1].Value);
+                        if (p.Name.Length == 0) p.Name = p.Dir;
+                        r.Add(p);
+                    }
+                }
+            }
+        }
+        catch { }
+        if (r.Count == 0)
+        {
+            foreach (var d in new string[] { "Default", "Profile 1", "Profile 2" })
+            {
+                var p = new ProfileInfo();
+                p.Dir = d; p.Name = d;
+                r.Add(p);
+            }
+        }
+        chromeProfiles = r;
+        return r;
+    }
+
+    string ProfileLabel(string dir)
+    {
+        foreach (var p in GetProfiles()) if (p.Dir == dir) return p.Name;
+        return dir;
+    }
+
+    string WebTag(Item it)
+    {
+        if (!IsWeb(it)) return "";
+        if (it.Web == "incognito") return "（无痕）";
+        if (it.Web.StartsWith("profile:", StringComparison.Ordinal)) return "（" + ProfileLabel(it.Web.Substring(8)) + "）";
+        return "";
+    }
+
+    string WebTipTail(Item it)
+    {
+        if (it.Web == "incognito") return "\n（Chrome 无痕窗口）";
+        if (it.Web.StartsWith("profile:", StringComparison.Ordinal)) return "\n（Chrome 用户：" + ProfileLabel(it.Web.Substring(8)) + "）";
+        return "\n（Chrome）";
+    }
+
+    static string FindChrome()
+    {
+        string[] subs = new string[] {
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+            @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe" };
+        foreach (var root in new RegistryKey[] { Registry.LocalMachine, Registry.CurrentUser })
+        {
+            foreach (var sub in subs)
+            {
+                try
+                {
+                    using (var k = root.OpenSubKey(sub))
+                    {
+                        if (k == null) continue;
+                        string v = k.GetValue("") as string;
+                        if (!string.IsNullOrEmpty(v) && File.Exists(v)) return v;
+                    }
+                }
+                catch { }
+            }
+        }
+        string[] cands = new string[] {
+            System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Google\Chrome\Application\chrome.exe"),
+            System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Google\Chrome\Application\chrome.exe"),
+            System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Google\Chrome\Application\chrome.exe") };
+        foreach (var c in cands) if (File.Exists(c)) return c;
+        return null;
+    }
+
+    void RunWeb(Item it)
+    {
+        string chrome = FindChrome();
+        if (chrome == null)
+        {
+            Msg("没有找到 Google Chrome，请确认已经安装。", "打开网页", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        string args = "";
+        if (it.Web == "incognito") args = "--incognito ";
+        else if (it.Web.StartsWith("profile:", StringComparison.Ordinal))
+            args = "--profile-directory=\"" + it.Web.Substring(8) + "\" ";
+        args += "\"" + it.Path.Substring(4) + "\"";
+        try
+        {
+            var psi = new ProcessStartInfo(chrome, args);
+            psi.UseShellExecute = false;
+            Process.Start(psi);
+        }
+        catch (Exception ex) { Msg(ex.Message, "打开网页失败", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+    }
+
+    // 添加 / 编辑网页项（it == null 表示新建）
+    void WebDialog(Item it)
+    {
+        bool isNew = it == null;
+        chromeProfiles = null;                       // 每次打开都重新读，Chrome 里新加的用户也能看到
+        var profiles = GetProfiles();
+        busy = true;
+        try
+        {
+            var f = new Form
+            {
+                Text = isNew ? "添加网页" : "编辑网页", Size = new Size(460, 305),
+                FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterScreen,
+                MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, TopMost = true
+            };
+            f.Font = new Font("Microsoft YaHei UI", 9f);
+            string mode = isNew ? "" : it.Web;
+            bool isProfile = mode.StartsWith("profile:", StringComparison.Ordinal);
+
+            var l1 = new Label { Text = "名称", Left = 12, Top = 16, Width = 40 };
+            var n = new TextBox { Left = 56, Top = 12, Width = 370, Text = isNew ? "" : it.Name };
+            var l2 = new Label { Text = "网址", Left = 12, Top = 50, Width = 40 };
+            var url = new TextBox { Left = 56, Top = 46, Width = 370, Text = isNew ? "" : it.Path.Substring(4) };
+
+            var rbN = new RadioButton { Text = "普通", Left = 56, Top = 78, Width = 70, Checked = mode.Length == 0 };
+            var rbP = new RadioButton { Text = "指定用户", Left = 130, Top = 78, Width = 90, Checked = isProfile };
+            var rbI = new RadioButton { Text = "无痕", Left = 226, Top = 78, Width = 70, Checked = mode == "incognito" };
+            var pc = new ComboBox { Left = 56, Top = 104, Width = 370, DropDownStyle = ComboBoxStyle.DropDownList };
+            foreach (var p in profiles) pc.Items.Add(p);
+            string wantDir = isProfile ? mode.Substring(8) : "";
+            for (int i = 0; i < pc.Items.Count; i++)
+                if (((ProfileInfo)pc.Items[i]).Dir == wantDir) pc.SelectedIndex = i;
+            if (pc.SelectedIndex < 0)
+            {
+                if (wantDir.Length > 0)
+                {
+                    var extra = new ProfileInfo();
+                    extra.Dir = wantDir; extra.Name = wantDir + "（未找到）";
+                    pc.Items.Add(extra);
+                    pc.SelectedItem = extra;
+                }
+                else if (pc.Items.Count > 0) pc.SelectedIndex = 0;
+            }
+            pc.Enabled = rbP.Checked;
+            EventHandler upd = delegate { pc.Enabled = rbP.Checked; };
+            rbN.CheckedChanged += upd; rbP.CheckedChanged += upd; rbI.CheckedChanged += upd;
+            var hint = new Label
+            {
+                Text = "无痕窗口里不带登录状态，所以“指定用户”和“无痕”只能二选一。",
+                Left = 56, Top = 130, Width = 370, Height = 18, ForeColor = Muted
+            };
+
+            var l3 = new Label { Text = "分组", Left = 12, Top = 160, Width = 40 };
+            var cmb = MkGroupCombo(isNew ? "" : it.Group, 156);
+            var l4 = new Label { Text = "快捷键", Left = 12, Top = 194, Width = 44 };
+            var hk = MkHotkeyCombo(isNew ? "" : it.Hotkey, 190);
+            var ok = new Button { Text = "确定", Left = 270, Top = 232, Width = 76 };
+            var cancel = new Button { Text = "取消", Left = 350, Top = 232, Width = 76, DialogResult = DialogResult.Cancel };
+            ok.Click += delegate
+            {
+                if (url.Text.Trim().Length == 0) { MessageBox.Show(f, "请填写网址。", "网页"); return; }
+                if (rbP.Checked && pc.SelectedItem == null)
+                { MessageBox.Show(f, "没有找到 Chrome 用户，请先在 Chrome 里登录一个用户。", "网页"); return; }
+                f.DialogResult = DialogResult.OK;
+            };
+            f.AcceptButton = ok; f.CancelButton = cancel;
+            f.Controls.AddRange(new Control[] { l1, n, l2, url, rbN, rbP, rbI, pc, hint, l3, cmb, l4, hk, ok, cancel });
+            if (f.ShowDialog() != DialogResult.OK) return;
+
+            string u = url.Text.Trim().Replace("|", "%7C");
+            if (u.IndexOf("://", StringComparison.Ordinal) < 0) u = "https://" + u;
+            string wm = rbI.Checked ? "incognito" : (rbP.Checked ? "profile:" + ((ProfileInfo)pc.SelectedItem).Dir : "");
+            string name = n.Text.Trim().Replace("|", " ");
+            if (name.Length == 0)
+            {
+                try { name = new Uri(u).Host; } catch { name = u; }
+            }
+            string ng = NormGroup(cmb.Text);
+            EnsureGroup(ng);
+            string hkv = HkFromCombo(hk.Text);
+            if (isNew) AddItem(name, "web:" + u, false, ng, hkv, wm);
+            else
+            {
+                it.Name = name; it.Path = "web:" + u; it.Group = ng; it.Hotkey = hkv; it.Web = wm;
+                UpdateTip(it);
+            }
+            Save(); ResizePopup(); Refresh_();
+        }
+        finally { busy = false; }
     }
 
     // ================= 置顶 =================
@@ -1006,7 +1237,7 @@ class LauncherForm : Form
 
     void UpdateTip(Item it)
     {
-        string t = IsKeys(it) ? "⌨ " + it.Path.Substring(5) : it.Path;
+        string t = IsKeys(it) ? "⌨ " + it.Path.Substring(5) : (IsWeb(it) ? it.Path.Substring(4) + WebTipTail(it) : it.Path);
         if (it.Hotkey.Length > 0) t += "\n全局快捷键：" + it.Hotkey;
         tip.SetToolTip(it.NameLbl, t + "\n（双击启动，长按拖动排序，右键更多）");
     }
@@ -1415,9 +1646,9 @@ class LauncherForm : Form
         b.Cursor = on ? Cursors.Hand : Cursors.Default;
     }
 
-    void AddItem(string name, string path, bool admin = false, string group = "", string hotkey = "")
+    void AddItem(string name, string path, bool admin = false, string group = "", string hotkey = "", string web = "")
     {
-        var it = new Item { Name = name, Path = path, Admin = admin, Group = NormGroup(group), Hotkey = (hotkey ?? "").Trim() };
+        var it = new Item { Name = name, Path = path, Admin = admin, Group = NormGroup(group), Hotkey = (hotkey ?? "").Trim(), Web = (web ?? "").Trim() };
         EnsureGroup(it.Group);
 
         it.Row = new Panel { Height = 32, BackColor = Color.White };
@@ -1441,7 +1672,7 @@ class LauncherForm : Form
         tip.SetToolTip(it.Stop, "关闭");
 
         var menu = MkMenu();
-        menu.Items.Add("编辑…").Click += delegate { if (IsKeys(it)) KeysDialog(it); else EditItem(it); };
+        menu.Items.Add("编辑…").Click += delegate { if (IsKeys(it)) KeysDialog(it); else if (IsWeb(it)) WebDialog(it); else EditItem(it); };
         var moveMi = new ToolStripMenuItem("移动到分组");
         menu.Opening += delegate { BuildMoveMenu(moveMi, it); };
         menu.Items.Add(moveMi);
@@ -1623,7 +1854,7 @@ class LauncherForm : Form
         {
             int n = it.Count;
             total += n;
-            it.NameLbl.Text = (IsKeys(it) ? "⌨ " : "") + it.Name + (it.Admin && !IsKeys(it) ? "（管理员）" : "") + (n > 1 ? "  ×" + n : "");
+            it.NameLbl.Text = (IsKeys(it) ? "⌨ " : (IsWeb(it) ? "↗ " : "")) + it.Name + WebTag(it) + (it.Admin && !IsKeys(it) && !IsWeb(it) ? "（管理员）" : "") + (n > 1 ? "  ×" + n : "");
             it.Dot.ForeColor = n > 0 ? Green : OffFg;
             it.NameLbl.ForeColor = n > 0 ? Green : SystemColors.ControlText;
             SetBtn(it.Start, multi || n == 0, Accent, Color.White);
@@ -1650,6 +1881,7 @@ class LauncherForm : Form
     void Run(Item it)
     {
         if (IsKeys(it)) { RunKeys(it, false); return; }
+        if (IsWeb(it)) { RunWeb(it); return; }
         if (!multi && it.Count > 0) return;
         try
         {
@@ -1724,8 +1956,8 @@ class LauncherForm : Form
     ToolStripMenuItem MenuForItem(Item it)
     {
         int n = it.Count;
-        string pre = IsKeys(it) ? "⌨ " : (n > 0 ? "● " : "○ ");
-        var mi = new ToolStripMenuItem(pre + it.Name + (it.Admin && !IsKeys(it) ? "（管理员）" : "") + (n > 1 ? "  ×" + n : ""));
+        string pre = IsKeys(it) ? "⌨ " : (IsWeb(it) ? "↗ " : (n > 0 ? "● " : "○ "));
+        var mi = new ToolStripMenuItem(pre + it.Name + WebTag(it) + (it.Admin && !IsKeys(it) && !IsWeb(it) ? "（管理员）" : "") + (n > 1 ? "  ×" + n : ""));
         mi.ToolTipText = it.Path;
         mi.Enabled = multi || n == 0;
         mi.Click += delegate { Run(it); };
@@ -1765,6 +1997,7 @@ class LauncherForm : Form
         if (items.Count > 0 || groups.Count > 0) trayMenu.Items.Add(new ToolStripSeparator());
 
         trayMenu.Items.Add("＋ 添加项目…").Click += delegate { AddDialog(); };
+        trayMenu.Items.Add("＋ 添加网页…").Click += delegate { WebDialog(null); };
         trayMenu.Items.Add("＋ 添加快捷键…").Click += delegate { KeysDialog(null); };
         trayMenu.Items.Add("＋ 新建分组…").Click += delegate { NewGroup(); };
         trayMenu.Items.Add(new ToolStripSeparator());

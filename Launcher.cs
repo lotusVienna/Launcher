@@ -15,7 +15,7 @@ using System.Windows.Forms;
 
 static class AppInfo
 {
-    public const string Version = "1.5.0";
+    public const string Version = "1.6.0";
     // GitHub 仓库，格式：用户名/仓库名
     public const string Repo = "lotusVienna/Launcher";
 }
@@ -55,18 +55,17 @@ class Item
     }
 }
 
-class GroupHeader
+class GroupTab
 {
     public string Key;                 // 分组名，"" 表示未分组
-    public Panel Row;
     public Label Lbl;
-    public Button StartAll, StopAll;
 }
 
 // ================= 弹出的小列表 =================
 class ListForm : Form
 {
     public Panel Host = new Panel();
+    public Panel TabBar = new Panel();      // 顶部横排的分组标签
     public Label Empty = new Label();
 
     public ListForm()
@@ -84,6 +83,17 @@ class ListForm : Form
         Host.AutoScroll = true;
         Host.BackColor = Color.White;
         Controls.Add(Host);
+
+        TabBar.Dock = DockStyle.Top;
+        TabBar.Height = 0;
+        TabBar.Visible = false;
+        TabBar.BackColor = Color.White;
+        TabBar.Paint += delegate (object s, PaintEventArgs e)
+        {
+            using (var pen = new Pen(Color.FromArgb(226, 229, 234)))
+                e.Graphics.DrawLine(pen, 0, TabBar.Height - 1, TabBar.Width, TabBar.Height - 1);
+        };
+        Controls.Add(TabBar);
 
         Empty.Text = "还没有项目\n把文件拖到小方块上，\n或在托盘菜单里选“添加项目”";
         Empty.TextAlign = ContentAlignment.MiddleCenter;
@@ -247,8 +257,11 @@ class LauncherForm : Form
 
     bool keep = true, multi = true, autoUpdate = true;
     List<string> groups = new List<string>();                       // 分组（保持用户创建的顺序）
-    List<string> collapsed = new List<string>();                    // 已折叠的分组，"*" 表示“未分组”
-    Dictionary<string, GroupHeader> headers = new Dictionary<string, GroupHeader>();
+    string curTab = "";                                             // 当前选中的分组标签，"" = 未分组
+    Dictionary<string, GroupTab> tabs = new Dictionary<string, GroupTab>();
+    Label plusTab;
+    string dragHot;                                                 // 拖动项目时，鼠标正悬在哪个标签上
+    static readonly Font TabFont = new Font("Microsoft YaHei UI", 8.5f);
     bool alwaysTop = true;                                          // 始终置顶
     string listKey = "Ctrl+Alt+L";                                  // 呼出/收起列表的全局快捷键，空 = 关闭
     Dictionary<int, Item> hotkeyMap = new Dictionary<int, Item>();  // 已注册的项目快捷键
@@ -689,7 +702,7 @@ class LauncherForm : Form
                     else if (key == "ontop") alwaysTop = val == "1";
                     else if (key == "listkey") listKey = val;
                     else if (key == "group") { EnsureGroup(NormGroup(val)); }
-                    else if (key == "collapsed") { if (!collapsed.Contains(val)) collapsed.Add(val); }
+                    else if (key == "tab") curTab = val == "*" ? "" : val;
                     else if (key == "edge")
                     {
                         if (val == "left") edge = Edge.Left;
@@ -737,7 +750,7 @@ class LauncherForm : Form
         sb.AppendLine("#edge=" + edge.ToString().ToLowerInvariant());
         sb.AppendLine("#pos=" + ax + "," + ay);
         foreach (var g in groups) sb.AppendLine("#group=" + g);
-        foreach (var c in collapsed) sb.AppendLine("#collapsed=" + c);
+        sb.AppendLine("#tab=" + (curTab.Length == 0 ? "*" : curTab));
         foreach (var it in items)
             sb.AppendLine(it.Name + "|" + it.Path + (it.Admin ? "|admin" : "") + (it.Group.Length > 0 ? "|g:" + it.Group : "") + (it.Hotkey.Length > 0 ? "|k:" + it.Hotkey : "") + (it.Web.Length > 0 ? "|w:" + it.Web : ""));
         Directory.CreateDirectory(Dir);
@@ -1397,64 +1410,38 @@ class LauncherForm : Form
             popup.Host.AutoScrollPosition = new Point(0, Math.Max(0, -popup.Host.AutoScrollPosition.Y - 14));
         else if (pt.Y > popup.Host.ClientSize.Height - 24)
             popup.Host.AutoScrollPosition = new Point(0, -popup.Host.AutoScrollPosition.Y + 14);
-        UpdateDrop(popup.Host.PointToClient(c));
+        UpdateDrop(c);
     }
 
-    List<object> DisplayOrder()
+    // 根据鼠标位置算出“落在哪个分组、哪一项之前”：悬在某个标签上 = 放进那个分组；在列表里 = 当前分组里的位置
+    void UpdateDrop(Point c)
     {
-        var r = new List<object>();
-        if (groups.Count == 0)
+        string over = null;
+        foreach (var kv in tabs)
         {
-            foreach (var it in items) r.Add(it);
-            return r;
+            var lbl = kv.Value.Lbl;
+            if (lbl.Visible && lbl.RectangleToScreen(lbl.ClientRectangle).Contains(c)) { over = kv.Key; break; }
         }
-        var keys = new List<string>();
-        if (ItemsIn("").Count > 0) keys.Add("");
-        foreach (var g in groups) keys.Add(g);
-        foreach (var k in keys)
+        if (over != null)
         {
-            r.Add(GetHeader(k));
-            if (!collapsed.Contains(CollKey(k)))
-                foreach (var it in ItemsIn(k)) r.Add(it);
+            dragHot = over;
+            dropGroup = over; dropBefore = null;
+            if (dropLine != null) dropLine.Visible = false;
+            StyleTabs();
+            return;
         }
-        return r;
-    }
+        dragHot = null;
 
-    Item FirstOf(string g, Item exclude)
-    {
-        foreach (var it in items) if (it.Group == g && it != exclude) return it;
-        return null;
-    }
-
-    // 根据鼠标位置算出“落在哪个分组、哪一项之前”，并画出插入线
-    void UpdateDrop(Point pt)
-    {
-        string group = "";
+        var pt = popup.Host.PointToClient(c);
+        string group = groups.Count > 0 ? curTab : "";
         Item before = null;
         int lineY = 6;
-        bool decided = false;
-        string prevGroup = null;
-        int lastBottom = 6;
-        foreach (var o in DisplayOrder())
+        foreach (var it in ItemsIn(group))
         {
-            var h = o as GroupHeader;
-            if (h != null)
-            {
-                int top = h.Row.Top, bot = h.Row.Bottom;
-                if (prevGroup != null && pt.Y < top + (bot - top) / 2)
-                { group = prevGroup; before = null; lineY = top - 3; decided = true; break; }   // 上一个分组的末尾
-                if (pt.Y < bot)
-                { group = h.Key; before = FirstOf(h.Key, dragItem); lineY = bot + 1; decided = true; break; }   // 这个分组的开头
-                prevGroup = h.Key; lastBottom = bot;
-                continue;
-            }
-            var it = (Item)o;
             if (it == dragItem) continue;
-            if (pt.Y < it.Row.Top + it.Row.Height / 2)
-            { group = it.Group; before = it; lineY = it.Row.Top - 2; decided = true; break; }
-            prevGroup = it.Group; lastBottom = it.Row.Bottom;
+            if (pt.Y < it.Row.Top + it.Row.Height / 2) { before = it; lineY = it.Row.Top - 2; break; }
+            lineY = it.Row.Bottom + 1;
         }
-        if (!decided) { group = prevGroup ?? ""; before = null; lineY = lastBottom + 1; }
         dropGroup = group; dropBefore = before;
 
         if (dropLine == null)
@@ -1465,6 +1452,7 @@ class LauncherForm : Form
         dropLine.SetBounds(8, lineY, Math.Max(popup.Host.ClientSize.Width - 16, 100), 3);
         dropLine.Visible = true;
         dropLine.BringToFront();
+        StyleTabs();
     }
 
     void FinishReorder()
@@ -1472,11 +1460,13 @@ class LauncherForm : Form
         reordering = false;
         var d = dragItem;
         dragItem = null;
+        dragHot = null;
         if (d != null) d.Row.BackColor = Color.White;
         if (dropLine != null) dropLine.Visible = false;
         popup.Cursor = Cursors.Default;
         if (d != null && dropGroup != null) ApplyDrop(d);
         dropGroup = null; dropBefore = null;
+        StyleTabs();
     }
 
     void ApplyDrop(Item d)
@@ -1495,7 +1485,6 @@ class LauncherForm : Form
             idx = idx >= 0 ? idx + 1 : items.Count;
         }
         items.Insert(idx, d);
-        collapsed.Remove(CollKey(g));
         Save(); ResizePopup(); Refresh_();
     }
 
@@ -1520,12 +1509,10 @@ class LauncherForm : Form
         return r;
     }
 
-    static string CollKey(string g) { return g.Length == 0 ? "*" : g; }
 
-    void ToggleGroup(string g)
+    void SelectTab(string g)
     {
-        string k = CollKey(g);
-        if (collapsed.Contains(k)) collapsed.Remove(k); else collapsed.Add(k);
+        curTab = g;
         Save();
         ResizePopup();
         Refresh_();
@@ -1536,7 +1523,7 @@ class LauncherForm : Form
         string g = NormGroup(Prompt("新建分组", "分组名称", ""));
         if (g.Length == 0) return;
         EnsureGroup(g);
-        collapsed.Remove(g);
+        curTab = g;
         Save(); ResizePopup(); Refresh_();
     }
 
@@ -1552,7 +1539,7 @@ class LauncherForm : Form
         int idx = groups.IndexOf(old);
         if (idx >= 0) groups[idx] = g;
         foreach (var it in items) if (it.Group == old) it.Group = g;
-        if (collapsed.Remove(old)) collapsed.Add(g);
+        if (curTab == old) curTab = g;
         Save(); ResizePopup(); Refresh_();
     }
 
@@ -1563,7 +1550,7 @@ class LauncherForm : Form
         if (Msg("删除分组“" + g + "”？" + tail, "删除分组", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
         foreach (var it in items) if (it.Group == g) it.Group = "";
         groups.Remove(g);
-        collapsed.Remove(g);
+        if (curTab == g) curTab = "";
         Save(); ResizePopup(); Refresh_();
     }
 
@@ -1582,7 +1569,6 @@ class LauncherForm : Form
         g = NormGroup(g);
         EnsureGroup(g);
         it.Group = g;
-        collapsed.Remove(g);
         Save(); ResizePopup(); Refresh_();
     }
 
@@ -1650,6 +1636,7 @@ class LauncherForm : Form
     {
         var it = new Item { Name = name, Path = path, Admin = admin, Group = NormGroup(group), Hotkey = (hotkey ?? "").Trim(), Web = (web ?? "").Trim() };
         EnsureGroup(it.Group);
+        if (!loading) curTab = it.Group;
 
         it.Row = new Panel { Height = 32, BackColor = Color.White };
         it.Dot = new Label
@@ -1765,30 +1752,22 @@ class LauncherForm : Form
         return y + 34;
     }
 
-    GroupHeader GetHeader(string key)
+    GroupTab GetTab(string key)
     {
-        GroupHeader h;
-        if (headers.TryGetValue(key, out h)) return h;
-        h = new GroupHeader { Key = key };
-        h.Row = new Panel { Height = 28, BackColor = Color.FromArgb(246, 247, 249), Cursor = Cursors.Hand };
-        h.Lbl = new Label
+        GroupTab t;
+        if (tabs.TryGetValue(key, out t)) return t;
+        t = new GroupTab();
+        t.Key = key;
+        t.Lbl = new Label
         {
-            AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, Cursor = Cursors.Hand,
-            Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold), ForeColor = Muted
+            Text = key.Length == 0 ? "未分组" : key, TextAlign = ContentAlignment.MiddleCenter,
+            Height = 26, Cursor = Cursors.Hand, Font = TabFont, BackColor = OffBg
         };
-        h.StartAll = MkBtn("▶", Accent, Color.White, 30, 24);
-        h.StopAll = MkBtn("■", DangerBg, Danger, 30, 24);
         string k = key;
-        MouseEventHandler toggle = delegate (object s, MouseEventArgs e)
+        t.Lbl.MouseClick += delegate (object s, MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left) ToggleGroup(k);
+            if (e.Button == MouseButtons.Left) SelectTab(k);
         };
-        h.Row.MouseClick += toggle; h.Lbl.MouseClick += toggle;
-        h.StartAll.Click += delegate { StartGroup(k); };
-        h.StopAll.Click += delegate { StopGroup(k); };
-        tip.SetToolTip(h.StartAll, "启动整组（已在运行的不会重复启动）");
-        tip.SetToolTip(h.StopAll, "关闭整组");
-
         var m = MkMenu();
         m.Items.Add("启动整组").Click += delegate { StartGroup(k); };
         m.Items.Add("关闭整组").Click += delegate { StopGroup(k); };
@@ -1800,51 +1779,89 @@ class LauncherForm : Form
             m.Items.Add(new ToolStripSeparator());
         }
         m.Items.Add("新建分组…").Click += delegate { NewGroup(); };
-        h.Row.ContextMenuStrip = m; h.Lbl.ContextMenuStrip = m;
+        t.Lbl.ContextMenuStrip = m;
+        popup.TabBar.Controls.Add(t.Lbl);
+        tabs[key] = t;
+        return t;
+    }
 
-        h.Row.Controls.Add(h.Lbl); h.Row.Controls.Add(h.StartAll); h.Row.Controls.Add(h.StopAll);
-        popup.Host.Controls.Add(h.Row);
-        headers[key] = h;
+    // 顶部横排标签：放不下就自动换行，返回标签栏高度
+    int LayoutTabs()
+    {
+        var keys = new List<string>();
+        if (ItemsIn("").Count > 0) keys.Add("");
+        foreach (var g in groups) keys.Add(g);
+        if (!keys.Contains(curTab)) curTab = keys.Count > 0 ? keys[0] : "";
+
+        if (plusTab == null)
+        {
+            plusTab = new Label
+            {
+                Text = "＋", TextAlign = ContentAlignment.MiddleCenter, Height = 26, Cursor = Cursors.Hand,
+                Font = TabFont, BackColor = Color.White, ForeColor = Muted
+            };
+            plusTab.MouseClick += delegate (object s, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left) NewGroup();
+            };
+            tip.SetToolTip(plusTab, "新建分组");
+            popup.TabBar.Controls.Add(plusTab);
+        }
+
+        int w = Math.Max(popup.ClientSize.Width - 2, 200);
+        foreach (var kv in tabs) kv.Value.Lbl.Visible = keys.Contains(kv.Key);
+        int x = 4, y = 4;
+        foreach (var k in keys)
+        {
+            var t = GetTab(k);
+            int tw = Math.Min(TextRenderer.MeasureText(t.Lbl.Text, TabFont).Width + 20, w - 8);
+            if (x + tw > w - 4 && x > 4) { x = 4; y += 30; }
+            t.Lbl.SetBounds(x, y, tw, 26);
+            x += tw + 4;
+        }
+        if (x + 28 > w - 4 && x > 4) { x = 4; y += 30; }
+        plusTab.SetBounds(x, y, 28, 26);
+        int h = y + 26 + 6;
+        if (popup.TabBar.Height != h) popup.TabBar.Height = h;
         return h;
+    }
+
+    // 标签配色：选中 = 蓝底白字；组里有项目在运行 = 绿字；拖动项目悬在它上面 = 浅蓝
+    void StyleTabs()
+    {
+        foreach (var kv in tabs)
+        {
+            int run = 0;
+            foreach (var mi in ItemsIn(kv.Key)) if (mi.Count > 0) run++;
+            bool sel = kv.Key == curTab;
+            bool hot = reordering && dragHot != null && dragHot == kv.Key;
+            kv.Value.Lbl.BackColor = hot ? Color.FromArgb(191, 219, 254) : (sel ? Accent : OffBg);
+            kv.Value.Lbl.ForeColor = sel ? Color.White : (run > 0 ? Green : Color.FromArgb(55, 65, 81));
+        }
     }
 
     // 排版：没有分组时和以前一样；有分组时按“未分组 → 各分组”依次排列，折叠的分组只显示标题
     int Layout_()
     {
         bool hasGroups = groups.Count > 0;
-        popup.Empty.Visible = items.Count == 0 && !hasGroups;
+        popup.TabBar.Visible = hasGroups;
+        int tabH = hasGroups ? LayoutTabs() : 0;
+        bool emptyView = items.Count == 0 && !hasGroups;
+        bool emptyGroup = hasGroups && ItemsIn(curTab).Count == 0;
+        popup.Empty.Visible = emptyView || emptyGroup;
+        if (emptyGroup) popup.Empty.Text = "这个分组还是空的\n把项目拖到上面的标签里，\n或右键项目选“移动到分组”";
+        else popup.Empty.Text = "还没有项目\n把文件拖到小方块上，\n或在托盘菜单里选“添加项目”";
+
         int y = 6;
         int w = Math.Max(popup.Host.ClientSize.Width - 8, 200);
-
-        var keys = new List<string>();
-        if (hasGroups)
+        foreach (var it in items)
         {
-            if (ItemsIn("").Count > 0) keys.Add("");
-            foreach (var g in groups) keys.Add(g);
+            bool vis = !hasGroups || it.Group == curTab;
+            it.Row.Visible = vis;
+            if (vis) y = PlaceRow(it, y, w, 0);
         }
-        foreach (var kvp in headers) kvp.Value.Row.Visible = keys.Contains(kvp.Key);
-
-        if (!hasGroups)
-        {
-            foreach (var it in items) { it.Row.Visible = true; y = PlaceRow(it, y, w, 0); }
-            return y;
-        }
-        foreach (var k in keys)
-        {
-            var h = GetHeader(k);
-            bool col = collapsed.Contains(CollKey(k));
-            h.Row.SetBounds(4, y, w, 28);
-            h.Lbl.SetBounds(2, 2, Math.Max(w - 30 - 30 - 16, 40), 24);
-            h.StartAll.SetBounds(w - 30 - 4 - 30 - 4, 2, 30, 24);
-            h.StopAll.SetBounds(w - 30 - 4, 2, 30, 24);
-            y += 30;
-            foreach (var it in ItemsIn(k))
-            {
-                it.Row.Visible = !col;
-                if (!col) y = PlaceRow(it, y, w, 8);
-            }
-        }
-        return y;
+        if (emptyGroup) y = 70;
+        return y + tabH;
     }
 
     void Refresh_()
@@ -1860,19 +1877,7 @@ class LauncherForm : Form
             SetBtn(it.Start, multi || n == 0, Accent, Color.White);
             SetBtn(it.Stop, n > 0, DangerBg, Danger);
         }
-        foreach (var kvp in headers)
-        {
-            var h = kvp.Value;
-            var mem = ItemsIn(kvp.Key);
-            int run = 0;
-            foreach (var mi in mem) if (mi.Count > 0) run++;
-            bool col = collapsed.Contains(CollKey(kvp.Key));
-            string nm = kvp.Key.Length == 0 ? "未分组" : kvp.Key;
-            h.Lbl.Text = (col ? "▸ " : "▾ ") + nm + "  " + mem.Count + (run > 0 ? "  · 运行 " + run : "");
-            h.Lbl.ForeColor = run > 0 ? Green : Muted;
-            SetBtn(h.StartAll, mem.Count > 0, Accent, Color.White);
-            SetBtn(h.StopAll, run > 0, DangerBg, Danger);
-        }
+        StyleTabs();
         if (total != running) { running = total; UpdateSkin(); }
         tray.Text = total > 0 ? "启动器 · 运行中 " + total : "启动器";
     }

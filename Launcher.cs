@@ -15,7 +15,7 @@ using System.Windows.Forms;
 
 static class AppInfo
 {
-    public const string Version = "1.6.0";
+    public const string Version = "1.6.1";
     // GitHub 仓库，格式：用户名/仓库名
     public const string Repo = "lotusVienna/Launcher";
 }
@@ -262,6 +262,12 @@ class LauncherForm : Form
     Label plusTab;
     string dragHot;                                                 // 拖动项目时，鼠标正悬在哪个标签上
     static readonly Font TabFont = new Font("Microsoft YaHei UI", 8.5f);
+    // 长按分组标签拖动排序
+    string pressTab, dragTab, tabDropKey;
+    int pressTabTime;
+    Point pressTabPos;
+    bool tabDragging = false, tabDropAfter = false, suppressTabClick = false;
+    Panel tabLine;
     bool alwaysTop = true;                                          // 始终置顶
     string listKey = "Ctrl+Alt+L";                                  // 呼出/收起列表的全局快捷键，空 = 关闭
     Dictionary<int, Item> hotkeyMap = new Dictionary<int, Item>();  // 已注册的项目快捷键
@@ -528,7 +534,7 @@ class LauncherForm : Form
         if (!Visible || dragging) return;
 
         // 点击列表和小方块之外：收起列表
-        if (popup.Visible && !busy && menuOpen == 0 && !reordering && !trayMenu.Visible && Control.MouseButtons != MouseButtons.None)
+        if (popup.Visible && !busy && menuOpen == 0 && !reordering && !tabDragging && !trayMenu.Visible && Control.MouseButtons != MouseButtons.None)
         {
             if (!popup.Bounds.Contains(c) && !Bounds.Contains(c)) popup.Hide();
         }
@@ -1375,6 +1381,91 @@ class LauncherForm : Form
         finally { busy = false; }
     }
 
+    // ================= 长按分组标签拖动排序 =================
+    // 返回 true 表示这一拍由标签排序占用（正在判断长按或正在拖动）
+    bool ProcessTabReorder(Point c)
+    {
+        bool left = Control.MouseButtons == MouseButtons.Left;
+        if (!tabDragging)
+        {
+            if (pressTab == null) return false;
+            if (!left) { pressTab = null; return false; }
+            if (Math.Abs(c.X - pressTabPos.X) > 6 || Math.Abs(c.Y - pressTabPos.Y) > 6) { pressTab = null; return false; }
+            if (Environment.TickCount - pressTabTime >= 350)
+            {
+                tabDragging = true;
+                dragTab = pressTab;
+                pressTab = null;
+                tabDropKey = null;
+                popup.Cursor = Cursors.SizeAll;
+                StyleTabs();
+            }
+            return true;
+        }
+        if (!left) { FinishTabReorder(); return true; }
+        UpdateTabDrop(c);
+        return true;
+    }
+
+    // 鼠标在哪个标签的左半/右半，就插在它前面/后面；悬在“未分组”上 = 放到所有分组最前面
+    void UpdateTabDrop(Point c)
+    {
+        GroupTab over = null;
+        foreach (var kv in tabs)
+        {
+            var lbl = kv.Value.Lbl;
+            if (lbl.Visible && lbl.RectangleToScreen(lbl.ClientRectangle).Contains(c)) { over = kv.Value; break; }
+        }
+        if (over == null || over.Key == dragTab) return;       // 不在任何标签上：保持上一次的位置
+
+        string refKey;
+        bool after;
+        if (over.Key.Length == 0)
+        {
+            if (groups.Count == 0) return;
+            refKey = groups[0]; after = false;
+        }
+        else
+        {
+            refKey = over.Key;
+            var r = over.Lbl.RectangleToScreen(over.Lbl.ClientRectangle);
+            after = c.X >= r.Left + r.Width / 2;
+        }
+        tabDropKey = refKey; tabDropAfter = after;
+
+        GroupTab rt;
+        if (!tabs.TryGetValue(refKey, out rt)) return;
+        if (tabLine == null)
+        {
+            tabLine = new Panel { BackColor = Accent, Width = 3, Height = 26 };
+            popup.TabBar.Controls.Add(tabLine);
+        }
+        tabLine.Location = new Point(after ? rt.Lbl.Right + 1 : rt.Lbl.Left - 3, rt.Lbl.Top);
+        tabLine.Visible = true;
+        tabLine.BringToFront();
+    }
+
+    void FinishTabReorder()
+    {
+        tabDragging = false;
+        string d = dragTab;
+        dragTab = null;
+        popup.Cursor = Cursors.Default;
+        if (tabLine != null) tabLine.Visible = false;
+        suppressTabClick = true;                               // 松手时不要当成“点击了标签”
+        if (d != null && tabDropKey != null && tabDropKey != d && groups.Contains(d))
+        {
+            groups.Remove(d);
+            int idx = groups.IndexOf(tabDropKey);
+            if (idx < 0) groups.Add(d);
+            else groups.Insert(tabDropAfter ? idx + 1 : idx, d);
+            Save();
+            ResizePopup();
+        }
+        tabDropKey = null;
+        Refresh_();
+    }
+
     // ================= 长按拖动排序 =================
     void PressItem(Item it, MouseEventArgs e)
     {
@@ -1387,6 +1478,7 @@ class LauncherForm : Form
     // 每个定时器周期调用：按住约 0.35 秒不动 → 进入拖动；松开 → 落下
     void ProcessReorder(Point c)
     {
+        if (ProcessTabReorder(c)) return;
         bool left = Control.MouseButtons == MouseButtons.Left;
         if (!reordering)
         {
@@ -1766,7 +1858,17 @@ class LauncherForm : Form
         string k = key;
         t.Lbl.MouseClick += delegate (object s, MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left) SelectTab(k);
+            if (e.Button == MouseButtons.Left && !suppressTabClick) SelectTab(k);
+        };
+        t.Lbl.MouseDown += delegate (object s, MouseEventArgs e)
+        {
+            suppressTabClick = false;
+            if (e.Button == MouseButtons.Left && k.Length > 0)      // “未分组”固定在最前，不能拖
+            {
+                pressTab = k;
+                pressTabTime = Environment.TickCount;
+                pressTabPos = Cursor.Position;
+            }
         };
         var m = MkMenu();
         m.Items.Add("启动整组").Click += delegate { StartGroup(k); };
@@ -1835,7 +1937,8 @@ class LauncherForm : Form
             foreach (var mi in ItemsIn(kv.Key)) if (mi.Count > 0) run++;
             bool sel = kv.Key == curTab;
             bool hot = reordering && dragHot != null && dragHot == kv.Key;
-            kv.Value.Lbl.BackColor = hot ? Color.FromArgb(191, 219, 254) : (sel ? Accent : OffBg);
+            bool lifted = tabDragging && dragTab == kv.Key;
+            kv.Value.Lbl.BackColor = lifted ? Color.FromArgb(147, 197, 253) : (hot ? Color.FromArgb(191, 219, 254) : (sel ? Accent : OffBg));
             kv.Value.Lbl.ForeColor = sel ? Color.White : (run > 0 ? Green : Color.FromArgb(55, 65, 81));
         }
     }

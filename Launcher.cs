@@ -15,7 +15,7 @@ using System.Windows.Forms;
 
 static class AppInfo
 {
-    public const string Version = "1.6.1";
+    public const string Version = "1.7.0";
     // GitHub 仓库，格式：用户名/仓库名
     public const string Repo = "lotusVienna/Launcher";
 }
@@ -247,6 +247,7 @@ class LauncherForm : Form
 
     const int S = 44;      // 小方块边长
     const int PEEK = 6;    // 收起后露出的像素
+    const string TempGroup = "临时";   // 拖入的文件/文件夹自动放进这个固定分组
 
     List<Item> items = new List<Item>();
     ListForm popup = new ListForm();
@@ -309,9 +310,7 @@ class LauncherForm : Form
         {
             var files = (string[])e.Data.GetData(DataFormats.FileDrop);
             if (files == null) return;
-            foreach (var f in files) AddItem(System.IO.Path.GetFileNameWithoutExtension(f), f);
-            Save();
-            ResizePopup();
+            DropFiles(files);
         };
         DragEnter += enter; DragDrop += drop;
         popup.DragEnter += enter; popup.DragDrop += drop;
@@ -991,6 +990,54 @@ class LauncherForm : Form
             Save(); ResizePopup(); Refresh_();
         }
         finally { busy = false; }
+    }
+
+    // ================= 拖入文件 / 文件夹：自动生成项目，放进固定分组“临时” =================
+    // 打开方式不用设置：.exe/.ps1/.bat/.cmd 直接运行，其他文件用系统默认程序打开，文件夹用资源管理器打开
+    void DropFiles(string[] files)
+    {
+        int added = 0, skipped = 0;
+        foreach (var f in files)
+        {
+            if (string.IsNullOrEmpty(f)) continue;
+            bool exists = false;
+            foreach (var it in items)
+                if (string.Equals(it.Path, f, StringComparison.OrdinalIgnoreCase)) { exists = true; break; }
+            if (exists) { skipped++; continue; }
+            bool isDir = Directory.Exists(f);
+            string name = isDir
+                ? System.IO.Path.GetFileName(f.TrimEnd(new char[] { '\\', '/' }))
+                : System.IO.Path.GetFileNameWithoutExtension(f);
+            if (string.IsNullOrEmpty(name)) name = f;
+            name = name.Replace("|", " ");
+            AddItem(name, f, false, TempGroup);
+            added++;
+        }
+        Save();
+        ResizePopup();
+        Refresh_();
+        if (added > 0)
+        {
+            tray.ShowBalloonTip(1500, "启动器", "已加入“" + TempGroup + "”分组：" + added + " 项" + (skipped > 0 ? "（另有 " + skipped + " 项已在列表里）" : ""), ToolTipIcon.Info);
+            // 拖放还没结束就弹窗口不稳，等一拍再展开列表
+            BeginInvoke(new Action(delegate { shown = true; leaveTick = 0; ShowList(); }));
+        }
+        else if (skipped > 0)
+            tray.ShowBalloonTip(1500, "启动器", "这些文件已经在列表里了。", ToolTipIcon.Info);
+    }
+
+    void ClearTemp()
+    {
+        var list = ItemsIn(TempGroup);
+        if (list.Count == 0) return;
+        if (Msg("清空“" + TempGroup + "”分组？\n里面的 " + list.Count + " 个项目会从启动器里移除，电脑上的文件不会被删除。",
+            "清空临时分组", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        foreach (var it in list)
+        {
+            popup.Host.Controls.Remove(it.Row);
+            items.Remove(it);
+        }
+        Save(); ResizePopup(); Refresh_();
     }
 
     // ================= 置顶 =================
@@ -1874,7 +1921,12 @@ class LauncherForm : Form
         m.Items.Add("启动整组").Click += delegate { StartGroup(k); };
         m.Items.Add("关闭整组").Click += delegate { StopGroup(k); };
         m.Items.Add(new ToolStripSeparator());
-        if (k.Length > 0)
+        if (k == TempGroup)
+        {
+            m.Items.Add("清空临时分组…").Click += delegate { ClearTemp(); };
+            m.Items.Add(new ToolStripSeparator());
+        }
+        else if (k.Length > 0)
         {
             m.Items.Add("重命名分组…").Click += delegate { RenameGroup(k); };
             m.Items.Add("删除分组…").Click += delegate { DeleteGroup(k); };

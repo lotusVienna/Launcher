@@ -15,7 +15,7 @@ using System.Windows.Forms;
 
 static class AppInfo
 {
-    public const string Version = "1.7.0";
+    public const string Version = "1.7.1";
     // GitHub 仓库，格式：用户名/仓库名
     public const string Repo = "lotusVienna/Launcher";
 }
@@ -84,14 +84,15 @@ class ListForm : Form
         Host.BackColor = Color.White;
         Controls.Add(Host);
 
-        TabBar.Dock = DockStyle.Top;
-        TabBar.Height = 0;
+        TabBar.Dock = DockStyle.Left;
+        TabBar.Width = 92;
         TabBar.Visible = false;
-        TabBar.BackColor = Color.White;
+        TabBar.AutoScroll = true;
+        TabBar.BackColor = Color.FromArgb(243, 244, 246);
         TabBar.Paint += delegate (object s, PaintEventArgs e)
         {
             using (var pen = new Pen(Color.FromArgb(226, 229, 234)))
-                e.Graphics.DrawLine(pen, 0, TabBar.Height - 1, TabBar.Width, TabBar.Height - 1);
+                e.Graphics.DrawLine(pen, TabBar.Width - 1, 0, TabBar.Width - 1, TabBar.Height);
         };
         Controls.Add(TabBar);
 
@@ -194,6 +195,8 @@ class LauncherForm : Form
     static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
     static readonly uint MyPid = (uint)Process.GetCurrentProcess().Id;
+    [DllImport("kernel32.dll")]
+    static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
 
     public static void NotifyExisting()
     {
@@ -263,12 +266,20 @@ class LauncherForm : Form
     Label plusTab;
     string dragHot;                                                 // 拖动项目时，鼠标正悬在哪个标签上
     static readonly Font TabFont = new Font("Microsoft YaHei UI", 8.5f);
+    static readonly Font TabFontBold = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold);
+    static readonly Color RailBg = Color.FromArgb(243, 244, 246);
+    const int RailW = 92;                                           // 左侧分组栏宽度
     // 长按分组标签拖动排序
     string pressTab, dragTab, tabDropKey;
     int pressTabTime;
     Point pressTabPos;
     bool tabDragging = false, tabDropAfter = false, suppressTabClick = false;
     Panel tabLine;
+    // 省电省内存：空闲时放慢定时器，并把内存还给系统
+    int lastStatus, idleMs;
+    bool trimmed = false, uiForce = false;
+    int waStamp, waAx, waAy;
+    Rectangle cachedWa;
     bool alwaysTop = true;                                          // 始终置顶
     string listKey = "Ctrl+Alt+L";                                  // 呼出/收起列表的全局快捷键，空 = 关闭
     Dictionary<int, Item> hotkeyMap = new Dictionary<int, Item>();  // 已注册的项目快捷键
@@ -433,6 +444,19 @@ class LauncherForm : Form
     }
 
     // ================= 贴边 / 收起 / 滑出 =================
+    // 屏幕工作区：缓存 1 秒，别每个定时器周期都去问系统
+    Rectangle WorkArea()
+    {
+        int now = Environment.TickCount;
+        if (waStamp == 0 || now - waStamp > 1000 || waAx != ax || waAy != ay)
+        {
+            cachedWa = Screen.FromPoint(new Point(ax, ay)).WorkingArea;
+            waStamp = now == 0 ? 1 : now;
+            waAx = ax; waAy = ay;
+        }
+        return cachedWa;
+    }
+
     static int Clamp(int v, int lo, int hi)
     {
         if (hi < lo) hi = lo;
@@ -441,7 +465,7 @@ class LauncherForm : Form
 
     Rectangle Calc(bool shownState)
     {
-        var wa = Screen.FromPoint(new Point(ax, ay)).WorkingArea;
+        var wa = WorkArea();
         int x, y;
         if (edge == Edge.Left || edge == Edge.Right)
         {
@@ -461,7 +485,7 @@ class LauncherForm : Form
     bool InHot(Point c)
     {
         var d = Calc(true);
-        var wa = Screen.FromPoint(new Point(ax, ay)).WorkingArea;
+        var wa = WorkArea();
         int t = 6, m = 14;
         Rectangle r;
         switch (edge)
@@ -510,18 +534,56 @@ class LauncherForm : Form
     // 托盘菜单带子菜单：点在子菜单里也算“在菜单内”
     bool InTrayMenu(Point c)
     {
-        if (trayMenu.Bounds.Contains(c)) return true;
-        foreach (ToolStripItem i in trayMenu.Items)
+        return trayMenu.Bounds.Contains(c) || InMenu(trayMenu.Items, c);
+    }
+
+    static bool InMenu(ToolStripItemCollection list, Point c)
+    {
+        foreach (ToolStripItem i in list)
         {
             var mi = i as ToolStripMenuItem;
-            if (mi != null && mi.DropDown.Visible && mi.DropDown.Bounds.Contains(c)) return true;
+            if (mi == null || !mi.DropDown.Visible) continue;
+            if (mi.DropDown.Bounds.Contains(c) || InMenu(mi.DropDownItems, c)) return true;
         }
         return false;
     }
 
+    // 有事要做（滑出、拖动、菜单、列表打开）才用 25 毫秒一拍，否则 100 毫秒一拍
+    bool NeedFast()
+    {
+        if (popup.Visible || busy || reordering || tabDragging || pressed || dragging) return true;
+        if (trayMenu.Visible || menuOpen > 0 || pressItem != null || pressTab != null || enterTick > 0) return true;
+        if (!Visible) return false;
+        if (shown) return true;
+        return Location != Calc(false).Location;
+    }
+
+    void SetRate(bool fast)
+    {
+        int want = fast ? 25 : 100;
+        if (timer.Interval != want) timer.Interval = want;
+        if (fast) { idleMs = 0; trimmed = false; return; }
+        if (trimmed) return;
+        idleMs += timer.Interval;
+        if (idleMs >= 5000) { trimmed = true; TrimMemory(); }
+    }
+
+    static void TrimMemory()
+    {
+        try
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, new IntPtr(-1), new IntPtr(-1));
+        }
+        catch { }
+    }
+
     void Tick_()
     {
-        if (++statusTick >= 32) { statusTick = 0; Refresh_(); KeepOnTop(); }
+        int now = Environment.TickCount;
+        if (now - lastStatus >= 800) { lastStatus = now; Refresh_(); KeepOnTop(); }
+        SetRate(NeedFast());
         Point c = Cursor.Position;
 
         // 右键菜单：小方块不抢焦点，系统不会替我们处理“点空白处关闭”，这里自己判断
@@ -646,7 +708,7 @@ class LauncherForm : Form
         int ch = Layout_();
         bool empty = items.Count == 0 && groups.Count == 0;
         int h = empty ? 80 : Math.Min(Math.Max(ch + 8, 60), 340);
-        popup.Size = new Size(260, h);
+        popup.Size = new Size(groups.Count > 0 ? 340 : 260, h);
         Layout_();
         if (popup.Visible) PlacePopup();
     }
@@ -654,7 +716,7 @@ class LauncherForm : Form
     void PlacePopup()
     {
         var d = Calc(true);
-        var wa = Screen.FromPoint(new Point(ax, ay)).WorkingArea;
+        var wa = WorkArea();
         int w = popup.Width, h = popup.Height, x, y;
         switch (edge)
         {
@@ -673,6 +735,8 @@ class LauncherForm : Form
     void ShowList()
     {
         if (!Visible) Show();
+        uiForce = true;
+        Refresh_();
         ResizePopup();
         PlacePopup();
         popup.Show();
@@ -949,7 +1013,7 @@ class LauncherForm : Form
             rbN.CheckedChanged += upd; rbP.CheckedChanged += upd; rbI.CheckedChanged += upd;
             var hint = new Label
             {
-                Text = "无痕窗口里不带登录状态，所以“指定用户”和“无痕”只能二选一。",
+                Text = "无痕窗口不带登录状态，指定用户和无痕只能二选一。",
                 Left = 56, Top = 130, Width = 370, Height = 18, ForeColor = Muted
             };
 
@@ -1239,7 +1303,7 @@ class LauncherForm : Form
         string want = string.IsNullOrEmpty(init) ? "无" : init;
         if (!c.Items.Contains(want)) c.Items.Add(want);
         c.SelectedItem = want;
-        tip.SetToolTip(c, "在任何程序里按这个组合键，就能直接启动这一项");
+        tip.SetToolTip(c, "在任何程序里按下此组合键即可启动");
         return c;
     }
 
@@ -1305,7 +1369,7 @@ class LauncherForm : Form
     {
         string t = IsKeys(it) ? "⌨ " + it.Path.Substring(5) : (IsWeb(it) ? it.Path.Substring(4) + WebTipTail(it) : it.Path);
         if (it.Hotkey.Length > 0) t += "\n全局快捷键：" + it.Hotkey;
-        tip.SetToolTip(it.NameLbl, t + "\n（双击启动，长按拖动排序，右键更多）");
+        tip.SetToolTip(it.NameLbl, t);
     }
 
     static string KeyName(Keys k)
@@ -1367,7 +1431,7 @@ class LauncherForm : Form
             var rec = new Button { Text = "录制", Left = 324, Top = 44, Width = 102 };
             var hint = new Label
             {
-                Text = "多个按键用逗号隔开，如 Ctrl+K, Ctrl+C。点“录制”后直接按下组合键即可填入（Enter、Esc、Tab、Win 键请手动输入）。",
+                Text = "多个按键用逗号隔开，如 Ctrl+K, Ctrl+C。点“录制”后直接按键（Enter、Esc、Tab、Win 需手动输入）。",
                 Left = 56, Top = 72, Width = 370, Height = 34, ForeColor = Muted
             };
             var l3 = new Label { Text = "分组", Left = 12, Top = 118, Width = 40 };
@@ -1476,7 +1540,7 @@ class LauncherForm : Form
         {
             refKey = over.Key;
             var r = over.Lbl.RectangleToScreen(over.Lbl.ClientRectangle);
-            after = c.X >= r.Left + r.Width / 2;
+            after = c.Y >= r.Top + r.Height / 2;
         }
         tabDropKey = refKey; tabDropAfter = after;
 
@@ -1484,10 +1548,10 @@ class LauncherForm : Form
         if (!tabs.TryGetValue(refKey, out rt)) return;
         if (tabLine == null)
         {
-            tabLine = new Panel { BackColor = Accent, Width = 3, Height = 26 };
+            tabLine = new Panel { BackColor = Accent, Height = 3 };
             popup.TabBar.Controls.Add(tabLine);
         }
-        tabLine.Location = new Point(after ? rt.Lbl.Right + 1 : rt.Lbl.Left - 3, rt.Lbl.Top);
+        tabLine.SetBounds(rt.Lbl.Left, after ? rt.Lbl.Bottom : rt.Lbl.Top - 3, rt.Lbl.Width, 3);
         tabLine.Visible = true;
         tabLine.BringToFront();
     }
@@ -1746,7 +1810,6 @@ class LauncherForm : Form
         c.Items.Add("未分组");
         foreach (var g in groups) c.Items.Add(g);
         c.Text = init.Length == 0 ? "未分组" : init;
-        tip.SetToolTip(c, "从列表选择，或直接输入新的分组名");
         return c;
     }
 
@@ -1798,17 +1861,16 @@ class LauncherForm : Form
         tip.SetToolTip(it.Stop, "关闭");
 
         var menu = MkMenu();
-        menu.Items.Add("编辑…").Click += delegate { if (IsKeys(it)) KeysDialog(it); else if (IsWeb(it)) WebDialog(it); else EditItem(it); };
+        menu.Items.Add("编辑…").Click += delegate { if (IsKeys(it)) KeysDialog(it); else if (IsWeb(it)) WebDialog(it); else ItemDialog(it); };
         var moveMi = new ToolStripMenuItem("移动到分组");
         menu.Opening += delegate { BuildMoveMenu(moveMi, it); };
         menu.Items.Add(moveMi);
         var adminMi = new ToolStripMenuItem("以管理员身份运行");
         adminMi.Click += delegate { it.Admin = !it.Admin; Save(); Refresh_(); };
-        menu.Opening += delegate { adminMi.Checked = it.Admin; };
+        menu.Opening += delegate { adminMi.Checked = it.Admin; adminMi.Visible = !IsKeys(it) && !IsWeb(it); };
         menu.Items.Add(adminMi);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("关闭最近启动的一个").Click += delegate { Kill(it, true); };
-        menu.Items.Add("关闭全部").Click += delegate { Kill(it, false); };
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("移除此项").Click += delegate
         {
@@ -1828,36 +1890,46 @@ class LauncherForm : Form
         Refresh_();
     }
 
-    // 编辑：名称、路径、是否管理员，一个对话框里改完
-    void EditItem(Item it)
+    // 添加 / 编辑普通项目（程序、脚本、文件、文件夹）；it == null 表示新建
+    void ItemDialog(Item it)
     {
+        bool isNew = it == null;
         busy = true;
         try
         {
             var f = new Form
             {
-                Text = "编辑", Size = new Size(460, 275), FormBorderStyle = FormBorderStyle.FixedDialog,
-                StartPosition = FormStartPosition.CenterScreen, MaximizeBox = false, MinimizeBox = false,
-                ShowInTaskbar = false, TopMost = true
+                Text = isNew ? "添加" : "编辑", Size = new Size(460, 275),
+                FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterScreen,
+                MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, TopMost = true
             };
             f.Font = new Font("Microsoft YaHei UI", 9f);
             var l1 = new Label { Text = "名称", Left = 12, Top = 16, Width = 40 };
-            var n = new TextBox { Left = 56, Top = 12, Width = 370, Text = it.Name };
+            var n = new TextBox { Left = 56, Top = 12, Width = 370, Text = isNew ? "" : it.Name };
             var l2 = new Label { Text = "路径", Left = 12, Top = 50, Width = 40 };
-            var p = new TextBox { Left = 56, Top = 46, Width = 300, Text = it.Path };
+            var p = new TextBox { Left = 56, Top = 46, Width = 300, Text = isNew ? "" : it.Path };
             var b = new Button { Text = "浏览", Left = 362, Top = 44, Width = 64 };
             var l3 = new Label { Text = "分组", Left = 12, Top = 84, Width = 40 };
-            var cmb = MkGroupCombo(it.Group);
+            var cmb = MkGroupCombo(isNew ? "" : it.Group);
             var l4 = new Label { Text = "快捷键", Left = 12, Top = 118, Width = 44 };
-            var hk = MkHotkeyCombo(it.Hotkey, 114);
-            var adm = new CheckBox { Text = "以管理员身份运行（启动时会弹出 UAC 确认）", Left = 56, Top = 148, Width = 370, Checked = it.Admin };
+            var hk = MkHotkeyCombo(isNew ? "" : it.Hotkey, 114);
+            var adm = new CheckBox { Text = "以管理员身份运行（启动时会弹出 UAC 确认）", Left = 56, Top = 148, Width = 370, Checked = !isNew && it.Admin };
             var ok = new Button { Text = "确定", Left = 270, Top = 186, Width = 76, DialogResult = DialogResult.OK };
             var cancel = new Button { Text = "取消", Left = 350, Top = 186, Width = 76, DialogResult = DialogResult.Cancel };
             b.Click += delegate
             {
                 var d = new OpenFileDialog { Filter = "脚本/程序|*.ps1;*.bat;*.cmd;*.exe|所有文件|*.*" };
-                try { string cur = System.IO.Path.GetDirectoryName(p.Text.Trim().Trim(new char[] { '"' })); if (Directory.Exists(cur)) d.InitialDirectory = cur; } catch { }
-                if (d.ShowDialog() == DialogResult.OK) p.Text = d.FileName;
+                try
+                {
+                    string cur = System.IO.Path.GetDirectoryName(p.Text.Trim().Trim(new char[] { '"' }));
+                    if (!string.IsNullOrEmpty(cur) && Directory.Exists(cur)) d.InitialDirectory = cur;
+                }
+                catch { }
+                if (d.ShowDialog() == DialogResult.OK)
+                {
+                    p.Text = d.FileName;
+                    if (n.Text.Length == 0) n.Text = System.IO.Path.GetFileNameWithoutExtension(d.FileName);
+                }
             };
             f.AcceptButton = ok; f.CancelButton = cancel;
             f.Controls.AddRange(new Control[] { l1, n, l2, p, b, l3, cmb, l4, hk, adm, ok, cancel });
@@ -1867,15 +1939,16 @@ class LauncherForm : Form
             if (path.Length == 0) return;
             string name = n.Text.Trim().Replace("|", " ");
             if (name.Length == 0) name = System.IO.Path.GetFileNameWithoutExtension(path);
-            it.Name = name; it.Path = path; it.Admin = adm.Checked;
             string ng = NormGroup(cmb.Text);
             EnsureGroup(ng);
-            it.Group = ng;
-            it.Hotkey = HkFromCombo(hk.Text);
-            UpdateTip(it);
-            Save();
-            ResizePopup();
-            Refresh_();
+            string hkv = HkFromCombo(hk.Text);
+            if (isNew) AddItem(name, path, adm.Checked, ng, hkv);
+            else
+            {
+                it.Name = name; it.Path = path; it.Admin = adm.Checked; it.Group = ng; it.Hotkey = hkv;
+                UpdateTip(it);
+            }
+            Save(); ResizePopup(); Refresh_();
         }
         finally { busy = false; }
     }
@@ -1899,8 +1972,9 @@ class LauncherForm : Form
         t.Key = key;
         t.Lbl = new Label
         {
-            Text = key.Length == 0 ? "未分组" : key, TextAlign = ContentAlignment.MiddleCenter,
-            Height = 26, Cursor = Cursors.Hand, Font = TabFont, BackColor = OffBg
+            Text = key.Length == 0 ? "未分组" : key, TextAlign = ContentAlignment.MiddleLeft,
+            Padding = new Padding(8, 0, 4, 0), AutoEllipsis = true,
+            Height = 28, Cursor = Cursors.Hand, Font = TabFont, BackColor = RailBg
         };
         string k = key;
         t.Lbl.MouseClick += delegate (object s, MouseEventArgs e)
@@ -1920,19 +1994,17 @@ class LauncherForm : Form
         var m = MkMenu();
         m.Items.Add("启动整组").Click += delegate { StartGroup(k); };
         m.Items.Add("关闭整组").Click += delegate { StopGroup(k); };
-        m.Items.Add(new ToolStripSeparator());
         if (k == TempGroup)
         {
-            m.Items.Add("清空临时分组…").Click += delegate { ClearTemp(); };
             m.Items.Add(new ToolStripSeparator());
+            m.Items.Add("清空临时分组…").Click += delegate { ClearTemp(); };
         }
         else if (k.Length > 0)
         {
+            m.Items.Add(new ToolStripSeparator());
             m.Items.Add("重命名分组…").Click += delegate { RenameGroup(k); };
             m.Items.Add("删除分组…").Click += delegate { DeleteGroup(k); };
-            m.Items.Add(new ToolStripSeparator());
         }
-        m.Items.Add("新建分组…").Click += delegate { NewGroup(); };
         t.Lbl.ContextMenuStrip = m;
         popup.TabBar.Controls.Add(t.Lbl);
         tabs[key] = t;
@@ -1951,33 +2023,25 @@ class LauncherForm : Form
         {
             plusTab = new Label
             {
-                Text = "＋", TextAlign = ContentAlignment.MiddleCenter, Height = 26, Cursor = Cursors.Hand,
-                Font = TabFont, BackColor = Color.White, ForeColor = Muted
+                Text = "＋ 新建", TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(8, 0, 4, 0),
+                Height = 28, Cursor = Cursors.Hand, Font = TabFont, BackColor = RailBg, ForeColor = Muted
             };
             plusTab.MouseClick += delegate (object s, MouseEventArgs e)
             {
                 if (e.Button == MouseButtons.Left) NewGroup();
             };
-            tip.SetToolTip(plusTab, "新建分组");
             popup.TabBar.Controls.Add(plusTab);
         }
-
-        int w = Math.Max(popup.ClientSize.Width - 2, 200);
         foreach (var kv in tabs) kv.Value.Lbl.Visible = keys.Contains(kv.Key);
-        int x = 4, y = 4;
+        int w = RailW - 12 - (keys.Count >= 10 ? SystemInformation.VerticalScrollBarWidth : 0);
+        int y = 8;
         foreach (var k in keys)
         {
-            var t = GetTab(k);
-            int tw = Math.Min(TextRenderer.MeasureText(t.Lbl.Text, TabFont).Width + 20, w - 8);
-            if (x + tw > w - 4 && x > 4) { x = 4; y += 30; }
-            t.Lbl.SetBounds(x, y, tw, 26);
-            x += tw + 4;
+            GetTab(k).Lbl.SetBounds(6, y, w, 28);
+            y += 30;
         }
-        if (x + 28 > w - 4 && x > 4) { x = 4; y += 30; }
-        plusTab.SetBounds(x, y, 28, 26);
-        int h = y + 26 + 6;
-        if (popup.TabBar.Height != h) popup.TabBar.Height = h;
-        return h;
+        plusTab.SetBounds(6, y, w, 28);
+        return y + 28 + 8;
     }
 
     // 标签配色：选中 = 蓝底白字；组里有项目在运行 = 绿字；拖动项目悬在它上面 = 浅蓝
@@ -1990,8 +2054,11 @@ class LauncherForm : Form
             bool sel = kv.Key == curTab;
             bool hot = reordering && dragHot != null && dragHot == kv.Key;
             bool lifted = tabDragging && dragTab == kv.Key;
-            kv.Value.Lbl.BackColor = lifted ? Color.FromArgb(147, 197, 253) : (hot ? Color.FromArgb(191, 219, 254) : (sel ? Accent : OffBg));
-            kv.Value.Lbl.ForeColor = sel ? Color.White : (run > 0 ? Green : Color.FromArgb(55, 65, 81));
+            var lbl = kv.Value.Lbl;
+            lbl.BackColor = lifted ? Color.FromArgb(147, 197, 253) : (hot ? Color.FromArgb(191, 219, 254) : (sel ? Color.White : RailBg));
+            lbl.ForeColor = sel ? Color.FromArgb(29, 78, 216) : (run > 0 ? Green : Color.FromArgb(55, 65, 81));
+            Font want = sel ? TabFontBold : TabFont;
+            if (lbl.Font != want) lbl.Font = want;
         }
     }
 
@@ -2016,23 +2083,26 @@ class LauncherForm : Form
             if (vis) y = PlaceRow(it, y, w, 0);
         }
         if (emptyGroup) y = 70;
-        return y + tabH;
+        return Math.Max(y, tabH);
     }
 
     void Refresh_()
     {
+        bool ui = popup.Visible || uiForce;      // 列表没显示时不必更新行和标签，省掉无用功
+        uiForce = false;
         int total = 0;
         foreach (var it in items)
         {
             int n = it.Count;
             total += n;
+            if (!ui) continue;
             it.NameLbl.Text = (IsKeys(it) ? "⌨ " : (IsWeb(it) ? "↗ " : "")) + it.Name + WebTag(it) + (it.Admin && !IsKeys(it) && !IsWeb(it) ? "（管理员）" : "") + (n > 1 ? "  ×" + n : "");
             it.Dot.ForeColor = n > 0 ? Green : OffFg;
             it.NameLbl.ForeColor = n > 0 ? Green : SystemColors.ControlText;
             SetBtn(it.Start, multi || n == 0, Accent, Color.White);
             SetBtn(it.Stop, n > 0, DangerBg, Danger);
         }
-        StyleTabs();
+        if (ui) StyleTabs();
         if (total != running) { running = total; UpdateSkin(); }
         tray.Text = total > 0 ? "启动器 · 运行中 " + total : "启动器";
     }
@@ -2127,7 +2197,6 @@ class LauncherForm : Form
     void BuildTrayMenu()
     {
         trayMenu.Items.Clear();
-        trayMenu.Items.Add("打开列表").Click += delegate { shown = true; leaveTick = 0; ShowList(); };
         trayMenu.Items.Add(Visible ? "隐藏小方块" : "显示小方块").Click += delegate
         {
             if (Visible) { popup.Hide(); Hide(); }
@@ -2156,12 +2225,13 @@ class LauncherForm : Form
         }
         if (items.Count > 0 || groups.Count > 0) trayMenu.Items.Add(new ToolStripSeparator());
 
-        trayMenu.Items.Add("＋ 添加项目…").Click += delegate { AddDialog(); };
-        trayMenu.Items.Add("＋ 添加网页…").Click += delegate { WebDialog(null); };
-        trayMenu.Items.Add("＋ 添加快捷键…").Click += delegate { KeysDialog(null); };
-        trayMenu.Items.Add("＋ 新建分组…").Click += delegate { NewGroup(); };
-        trayMenu.Items.Add(new ToolStripSeparator());
+        var addMi = new ToolStripMenuItem("＋ 添加");
+        addMi.DropDownItems.Add("项目…").Click += delegate { ItemDialog(null); };
+        addMi.DropDownItems.Add("网页…").Click += delegate { WebDialog(null); };
+        addMi.DropDownItems.Add("快捷键…").Click += delegate { KeysDialog(null); };
+        trayMenu.Items.Add(addMi);
 
+        var setMi = new ToolStripMenuItem("设置");
         var o1 = new ToolStripMenuItem("结束后保持窗口（防闪退）") { Checked = keep };
         o1.Click += delegate { keep = !keep; Save(); };
         var o2 = new ToolStripMenuItem("允许多开") { Checked = multi };
@@ -2180,13 +2250,12 @@ class LauncherForm : Form
             pi.Click += delegate { listKey = pv; Save(); };
             hkm.DropDownItems.Add(pi);
         }
-        trayMenu.Items.Add(o1); trayMenu.Items.Add(o2); trayMenu.Items.Add(o3); trayMenu.Items.Add(o4);
-        trayMenu.Items.Add(o5); trayMenu.Items.Add(hkm);
+        setMi.DropDownItems.Add(o1); setMi.DropDownItems.Add(o2); setMi.DropDownItems.Add(o3);
+        setMi.DropDownItems.Add(o4); setMi.DropDownItems.Add(o5); setMi.DropDownItems.Add(hkm);
+        trayMenu.Items.Add(setMi);
         trayMenu.Items.Add(new ToolStripSeparator());
 
-        trayMenu.Items.Add("检查更新").Click += delegate { CheckUpdate(false); };
-        var ver = trayMenu.Items.Add("版本 v" + AppInfo.Version);
-        ver.Enabled = false;
+        trayMenu.Items.Add("检查更新（当前 v" + AppInfo.Version + "）").Click += delegate { CheckUpdate(false); };
         var closeAll = trayMenu.Items.Add("关闭全部运行项");
         closeAll.Enabled = any;
         closeAll.Click += delegate { foreach (var it in items) Kill(it, false); };
@@ -2408,52 +2477,6 @@ class LauncherForm : Form
         finally { busy = false; }
     }
 
-    void AddDialog()
-    {
-        busy = true;
-        try
-        {
-            var f = new Form
-            {
-                Text = "添加", Size = new Size(460, 275), FormBorderStyle = FormBorderStyle.FixedDialog,
-                StartPosition = FormStartPosition.CenterScreen, MaximizeBox = false, MinimizeBox = false,
-                ShowInTaskbar = false, TopMost = true
-            };
-            f.Font = new Font("Microsoft YaHei UI", 9f);
-            var l1 = new Label { Text = "名称", Left = 12, Top = 16, Width = 40 };
-            var n = new TextBox { Left = 56, Top = 12, Width = 370 };
-            var l2 = new Label { Text = "路径", Left = 12, Top = 50, Width = 40 };
-            var p = new TextBox { Left = 56, Top = 46, Width = 300 };
-            var b = new Button { Text = "浏览", Left = 362, Top = 44, Width = 64 };
-            var l3 = new Label { Text = "分组", Left = 12, Top = 84, Width = 40 };
-            var cmb = MkGroupCombo("");
-            var l4 = new Label { Text = "快捷键", Left = 12, Top = 118, Width = 44 };
-            var hk = MkHotkeyCombo("", 114);
-            var adm = new CheckBox { Text = "以管理员身份运行（启动时会弹出 UAC 确认）", Left = 56, Top = 148, Width = 370 };
-            var ok = new Button { Text = "确定", Left = 270, Top = 186, Width = 76, DialogResult = DialogResult.OK };
-            var cancel = new Button { Text = "取消", Left = 350, Top = 186, Width = 76, DialogResult = DialogResult.Cancel };
-            b.Click += delegate
-            {
-                var d = new OpenFileDialog { Filter = "脚本/程序|*.ps1;*.bat;*.cmd;*.exe|所有文件|*.*" };
-                if (d.ShowDialog() == DialogResult.OK)
-                {
-                    p.Text = d.FileName;
-                    if (n.Text.Length == 0) n.Text = System.IO.Path.GetFileNameWithoutExtension(d.FileName);
-                }
-            };
-            f.AcceptButton = ok; f.CancelButton = cancel;
-            f.Controls.AddRange(new Control[] { l1, n, l2, p, b, l3, cmb, l4, hk, adm, ok, cancel });
-            if (f.ShowDialog() == DialogResult.OK && p.Text.Trim().Length > 0)
-            {
-                string name = n.Text.Trim().Length > 0 ? n.Text.Trim().Replace("|", " ")
-                            : System.IO.Path.GetFileNameWithoutExtension(p.Text.Trim());
-                AddItem(name, p.Text.Trim().Trim(new char[] { '"' }), adm.Checked, NormGroup(cmb.Text), HkFromCombo(hk.Text));
-                Save();
-                ResizePopup();
-            }
-        }
-        finally { busy = false; }
-    }
 }
 
 static class Program
